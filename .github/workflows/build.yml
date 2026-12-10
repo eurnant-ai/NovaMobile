@@ -1,0 +1,170 @@
+
+name: Build SA-MP Admin Assistant
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - main
+    paths:
+      - '**.zip'
+      - '.github/workflows/build.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build Windows EXE
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Find and extract project ZIP
+        shell: pwsh
+        run: |
+          $archives = @(
+            Get-ChildItem -Path $env:GITHUB_WORKSPACE -Filter "*.zip" -File -Recurse |
+            Where-Object { $_.FullName -notmatch '[\\/]\.git[\\/]' }
+          )
+
+          if ($archives.Count -eq 0) {
+            throw "No ZIP archives found"
+          }
+
+          $preferred = @(
+            $archives | Where-Object {
+              $_.Name -in @(
+                "SA-MP-Admin-Assistant-GitHub.zip",
+                "SA-MP-Admin-Assistant-GitHub-fixed.zip",
+                "project.zip"
+              )
+            }
+          )
+
+          if ($preferred.Count -eq 1) {
+            $archive = $preferred[0]
+          }
+          elseif ($archives.Count -eq 1) {
+            $archive = $archives[0]
+          }
+          else {
+            throw "Multiple ZIP archives found"
+          }
+
+          $destination = "$env:RUNNER_TEMP\SampAdminAssistant"
+
+          Expand-Archive -LiteralPath $archive.FullName -DestinationPath $destination -Force
+
+          $cmake = Get-ChildItem -Path $destination -Filter "CMakeLists.txt" -Recurse |
+            Select-Object -First 1
+
+          if (!$cmake) {
+            throw "CMakeLists.txt not found"
+          }
+
+          $source = $cmake.Directory.FullName
+
+          if (!(Test-Path "$source\vcpkg.json")) {
+            throw "vcpkg.json not found"
+          }
+
+          "SOURCE_DIR=$source" | Out-File $env:GITHUB_ENV -Append
+
+      - name: Install vcpkg
+        shell: pwsh
+        run: |
+          $root = "$env:RUNNER_TEMP\vcpkg"
+
+          git clone --depth 1 https://github.com/microsoft/vcpkg.git $root
+
+          & "$root\bootstrap-vcpkg.bat" -disableMetrics
+
+          if ($LASTEXITCODE -ne 0) {
+            throw "vcpkg installation failed"
+          }
+
+          "VCPKG_ROOT=$root" | Out-File $env:GITHUB_ENV -Append
+
+      - name: Configure CMake
+        shell: pwsh
+        run: |
+          cmake `
+            -S "$env:SOURCE_DIR" `
+            -B "$env:GITHUB_WORKSPACE\build" `
+            "-DCMAKE_TOOLCHAIN_FILE=$env:VCPKG_ROOT/scripts/buildsystems/vcpkg.cmake" `
+            -DVCPKG_TARGET_TRIPLET=x64-windows
+
+          if ($LASTEXITCODE -ne 0) {
+            throw "CMake configuration failed"
+          }
+
+      - name: Build project
+        shell: pwsh
+        run: |
+          cmake --build "$env:GITHUB_WORKSPACE\build" --config Release
+
+          if ($LASTEXITCODE -ne 0) {
+            throw "Compilation failed"
+          }
+
+      - name: Package application with dependencies
+        shell: pwsh
+        run: |
+          $build = "$env:GITHUB_WORKSPACE\build"
+          $exe = "$build\Release\SampAdminAssistant.exe"
+
+          if (!(Test-Path $exe)) {
+            throw "EXE not found: $exe"
+          }
+
+          # Правильный путь установки vcpkg
+          $installed = "$build\vcpkg_installed\x64-windows"
+          $bin = "$installed\bin"
+
+          if (!(Test-Path $bin)) {
+            throw "DLL directory not found: $bin"
+          }
+
+          $package = "$env:GITHUB_WORKSPACE\package"
+
+          New-Item -ItemType Directory -Force -Path $package | Out-Null
+
+          Copy-Item -LiteralPath $exe -Destination $package
+
+          # Копируем DLL из Release bin
+          $dlls = Get-ChildItem -Path $bin -Filter "*.dll" -File
+
+          if ($dlls.Count -eq 0) {
+            throw "No DLL files found in $bin"
+          }
+
+          foreach ($dll in $dlls) {
+            Copy-Item -LiteralPath $dll.FullName -Destination $package -Force
+          }
+
+          # Проверяем Tesseract
+          $tesseract = Get-ChildItem -Path $package -Filter "tesseract*.dll" -File
+
+          if ($tesseract.Count -eq 0) {
+            throw "Tesseract DLL not found"
+          }
+
+          # Копируем языковые данные, если они присутствуют
+          $tessdata = "$installed\share\tessdata"
+
+          if (Test-Path $tessdata) {
+            Copy-Item -Path $tessdata -Destination "$package\tessdata" -Recurse -Force
+          }
+
+          Write-Host "Application package:"
+          Get-ChildItem $package -Recurse
+
+      - name: Upload application
+        uses: actions/upload-artifact@v4
+        with:
+          name: SA-MP-Admin-Assistant-Windows
+          path: package/
+          if-no-files-found: error
