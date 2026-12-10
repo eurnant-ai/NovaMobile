@@ -1,0 +1,103 @@
+name: Build SA-MP Admin Assistant
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - '**/*.zip'
+      - '.github/workflows/build.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Extract project ZIP
+        shell: pwsh
+        run: |
+          $archives = @(Get-ChildItem $env:GITHUB_WORKSPACE -Filter "*.zip" -File -Recurse |
+            Where-Object { $_.FullName -notmatch '[\\/]\.git[\\/]' })
+          if ($archives.Count -eq 0) { throw "Project ZIP not found" }
+
+          $archive = $archives | Where-Object {
+            $_.Name -eq "SA-MP-Admin-Assistant-with-AutoReplies.zip"
+          } | Select-Object -First 1
+
+          if (!$archive) {
+            if ($archives.Count -eq 1) { $archive = $archives[0] }
+            else { throw "Several ZIP files found; keep only the project ZIP" }
+          }
+
+          $destination = "$env:RUNNER_TEMP\SampAdminAssistant"
+          Expand-Archive -LiteralPath $archive.FullName -DestinationPath $destination -Force
+          $cmake = Get-ChildItem $destination -Filter "CMakeLists.txt" -Recurse | Select-Object -First 1
+          if (!$cmake) { throw "CMakeLists.txt not found inside ZIP" }
+          "SOURCE_DIR=$($cmake.Directory.FullName)" | Out-File $env:GITHUB_ENV -Append
+
+      - name: Install vcpkg and Tesseract
+        shell: pwsh
+        run: |
+          $root = "$env:RUNNER_TEMP\vcpkg"
+          git clone --depth 1 https://github.com/microsoft/vcpkg.git $root
+          & "$root\bootstrap-vcpkg.bat" -disableMetrics
+          if ($LASTEXITCODE -ne 0) { throw "vcpkg bootstrap failed" }
+          "VCPKG_ROOT=$root" | Out-File $env:GITHUB_ENV -Append
+
+          # Explicit classic-mode install prevents the missing package-config error.
+          & "$root\vcpkg.exe" install tesseract:x64-windows
+          if ($LASTEXITCODE -ne 0) { throw "Tesseract installation failed" }
+
+      - name: Configure CMake
+        shell: pwsh
+        run: |
+          cmake `
+            -S "$env:SOURCE_DIR" `
+            -B "$env:RUNNER_TEMP\build" `
+            "-DCMAKE_TOOLCHAIN_FILE=$env:VCPKG_ROOT/scripts/buildsystems/vcpkg.cmake" `
+            "-DCMAKE_PREFIX_PATH=$env:VCPKG_ROOT/installed/x64-windows" `
+            -DVCPKG_TARGET_TRIPLET=x64-windows `
+            -DVCPKG_MANIFEST_MODE=OFF
+          if ($LASTEXITCODE -ne 0) { throw "CMake configuration failed" }
+
+      - name: Build
+        shell: pwsh
+        run: |
+          cmake --build "$env:RUNNER_TEMP\build" --config Release
+          if ($LASTEXITCODE -ne 0) { throw "Compilation failed" }
+
+      - name: Package application
+        shell: pwsh
+        run: |
+          $exe = "$env:RUNNER_TEMP\build\Release\SampAdminAssistant.exe"
+          if (!(Test-Path $exe)) { throw "EXE not found: $exe" }
+
+          $bin = "$env:VCPKG_ROOT\installed\x64-windows\bin"
+          if (!(Test-Path $bin)) { throw "vcpkg DLL directory not found: $bin" }
+
+          $package = "$env:GITHUB_WORKSPACE\package"
+          $tessdata = "$package\tessdata"
+          New-Item -ItemType Directory -Force -Path $package | Out-Null
+          New-Item -ItemType Directory -Force -Path $tessdata | Out-Null
+          Copy-Item $exe $package -Force
+
+          $dlls = Get-ChildItem $bin -Filter "*.dll" -File
+          if ($dlls.Count -eq 0) { throw "No dependency DLLs found" }
+          foreach ($dll in $dlls) { Copy-Item $dll.FullName $package -Force }
+
+          Invoke-WebRequest -Uri "https://raw.githubusercontent.com/tesseract-ocr/tessdata_fast/main/rus.traineddata" -OutFile "$tessdata\rus.traineddata"
+          Invoke-WebRequest -Uri "https://raw.githubusercontent.com/tesseract-ocr/tessdata_fast/main/eng.traineddata" -OutFile "$tessdata\eng.traineddata"
+
+          if (!(Test-Path "$tessdata\rus.traineddata") -or !(Test-Path "$tessdata\eng.traineddata")) {
+            throw "OCR language data download failed"
+          }
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: SA-MP-Admin-Assistant-Windows
+          path: package/
+          if-no-files-found: error
