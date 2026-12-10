@@ -1,0 +1,79 @@
+name: Build project from ZIP
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - main
+    paths:
+      - project.zip
+      - .github/workflows/build.yml
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Extract project ZIP
+        shell: pwsh
+        run: |
+          $archive = Join-Path $env:GITHUB_WORKSPACE "project.zip"
+          if (-not (Test-Path $archive)) {
+            throw "project.zip was not found in the repository root. Upload your project ZIP with this exact name."
+          }
+
+          $extractPath = Join-Path $env:RUNNER_TEMP "samp-project"
+          if (Test-Path $extractPath) {
+            Remove-Item $extractPath -Recurse -Force
+          }
+          Expand-Archive -LiteralPath $archive -DestinationPath $extractPath -Force
+
+          $cmakeFile = Get-ChildItem -Path $extractPath -Filter "CMakeLists.txt" -Recurse |
+            Select-Object -First 1
+
+          if (-not $cmakeFile) {
+            throw "CMakeLists.txt was not found inside project.zip."
+          }
+
+          "PROJECT_SOURCE=$($cmakeFile.Directory.FullName)" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+
+      - name: Install vcpkg
+        shell: pwsh
+        run: |
+          $vcpkgRoot = Join-Path $env:RUNNER_TEMP "vcpkg"
+          git clone --depth 1 https://github.com/microsoft/vcpkg.git $vcpkgRoot
+          if ($LASTEXITCODE -ne 0) { throw "Could not download vcpkg." }
+
+          & (Join-Path $vcpkgRoot "bootstrap-vcpkg.bat") -disableMetrics
+          if ($LASTEXITCODE -ne 0) { throw "Could not bootstrap vcpkg." }
+
+          "VCPKG_ROOT=$vcpkgRoot" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+
+      - name: Configure CMake
+        shell: pwsh
+        run: |
+          cmake -S "$env:PROJECT_SOURCE" -B "$env:GITHUB_WORKSPACE\build" `
+            "-DCMAKE_TOOLCHAIN_FILE=$env:VCPKG_ROOT/scripts/buildsystems/vcpkg.cmake" `
+            -DVCPKG_TARGET_TRIPLET=x64-windows `
+            -DCMAKE_BUILD_TYPE=Release
+          if ($LASTEXITCODE -ne 0) { throw "CMake configuration failed." }
+
+      - name: Build Release
+        shell: pwsh
+        run: |
+          cmake --build "$env:GITHUB_WORKSPACE\build" --config Release
+          if ($LASTEXITCODE -ne 0) { throw "Compilation failed." }
+
+      - name: Upload build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: SA-MP-Admin-Assistant-Windows
+          path: |
+            build/Release/SampAdminAssistant.exe
+          if-no-files-found: error
