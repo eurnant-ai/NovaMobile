@@ -1,0 +1,126 @@
+
+name: Build SA-MP Admin Assistant
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - main
+    paths:
+      - SA-MP-Admin-Assistant-GitHub.zip
+      - .github/workflows/build.yml
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build Windows EXE
+    runs-on: windows-latest
+
+    steps:
+      # 1. Получаем файлы репозитория
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      # 2. Находим и распаковываем ZIP
+      - name: Extract project ZIP
+        shell: pwsh
+        run: |
+          $zipPath = Join-Path $env:GITHUB_WORKSPACE "SA-MP-Admin-Assistant-GitHub.zip"
+
+          if (!(Test-Path $zipPath)) {
+            throw "Archive not found: SA-MP-Admin-Assistant-GitHub.zip"
+          }
+
+          $destination = Join-Path $env:RUNNER_TEMP "SampAdminAssistant"
+
+          Expand-Archive `
+            -LiteralPath $zipPath `
+            -DestinationPath $destination `
+            -Force
+
+          $cmakeFile = Get-ChildItem `
+            -Path $destination `
+            -Filter "CMakeLists.txt" `
+            -Recurse |
+            Select-Object -First 1
+
+          if (!$cmakeFile) {
+            throw "CMakeLists.txt not found inside archive"
+          }
+
+          $sourceDir = $cmakeFile.Directory.FullName
+
+          if (!(Test-Path (Join-Path $sourceDir "vcpkg.json"))) {
+            throw "vcpkg.json not found"
+          }
+
+          "SOURCE_DIR=$sourceDir" |
+            Out-File $env:GITHUB_ENV -Append
+
+          Write-Host "Project source: $sourceDir"
+
+      # 3. Устанавливаем vcpkg
+      - name: Install vcpkg
+        shell: pwsh
+        run: |
+          $vcpkgRoot = Join-Path $env:RUNNER_TEMP "vcpkg"
+
+          git clone --depth 1 `
+            https://github.com/microsoft/vcpkg.git `
+            $vcpkgRoot
+
+          & "$vcpkgRoot/bootstrap-vcpkg.bat" -disableMetrics
+
+          if ($LASTEXITCODE -ne 0) {
+            throw "vcpkg bootstrap failed"
+          }
+
+          "VCPKG_ROOT=$vcpkgRoot" |
+            Out-File $env:GITHUB_ENV -Append
+
+      # 4. Настраиваем CMake и зависимости
+      - name: Configure CMake
+        shell: pwsh
+        run: |
+          cmake `
+            -S "$env:SOURCE_DIR" `
+            -B "$env:GITHUB_WORKSPACE/build" `
+            "-DCMAKE_TOOLCHAIN_FILE=$env:VCPKG_ROOT/scripts/buildsystems/vcpkg.cmake" `
+            -DVCPKG_TARGET_TRIPLET=x64-windows
+
+          if ($LASTEXITCODE -ne 0) {
+            throw "CMake configuration failed"
+          }
+
+      # 5. Собираем EXE
+      - name: Build project
+        shell: pwsh
+        run: |
+          cmake --build "$env:GITHUB_WORKSPACE/build" --config Release
+
+          if ($LASTEXITCODE -ne 0) {
+            throw "Project compilation failed"
+          }
+
+      # 6. Проверяем результат
+      - name: Check executable
+        shell: pwsh
+        run: |
+          $exe = "$env:GITHUB_WORKSPACE/build/Release/SampAdminAssistant.exe"
+
+          if (!(Test-Path $exe)) {
+            throw "SampAdminAssistant.exe was not created"
+          }
+
+          Write-Host "Build successful!"
+          Get-Item $exe
+
+      # 7. Загружаем EXE в Artifacts
+      - name: Upload executable
+        uses: actions/upload-artifact@v4
+        with:
+          name: SA-MP-Admin-Assistant-Windows
+          path: build/Release/SampAdminAssistant.exe
+          if-no-files-found: error
